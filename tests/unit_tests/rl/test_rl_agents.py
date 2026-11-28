@@ -1,6 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import asyncio
 import sys
+from contextlib import nullcontext
 from unittest.mock import MagicMock
 
 import pytest
@@ -20,8 +22,11 @@ sys.modules.setdefault("math_verify", _mock_math_verify())
 
 from examples.rl.environments.countdown.countdown import compute_score as countdown_compute_score
 from examples.rl.environments.math.math_agent import MathAgent
+from megatron.rl.agent.api import EvaluationRequest
 from megatron.rl.agent.pass_at_evaluation_agent import PassAtEvaluationResult
+from megatron.rl.agent.reward_only_agent import RewardOnlyAgent
 from megatron.rl.inference import LLMChatMessage
+from tests.unit_tests.rl.test_rollout_generation import MockInferenceInterface
 
 
 def _make_math_agent(
@@ -138,3 +143,69 @@ def test_pass_at_result_accepts_mixed_responses():
             greedy_response='y',
             greedy_reward=0.0,
         )
+
+
+class _ScriptedAgent(RewardOnlyAgent):
+    """Prompt i's episodes play goldens[i]['outcomes'] in turn, greedy last: reward or exception."""
+
+    async def evaluation_prompts(self, num_prompts, validation=False):
+        return [(f't{i}', golden) for i, golden in enumerate(self.goldens)]
+
+    async def get_reward(self, response, golden, finish_reason):
+        outcome = golden['outcomes'].pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+@pytest.mark.parametrize(
+    "kwargs, script, expected, logs",
+    [
+        (
+            {},
+            [[1] * 33, [ValueError(), *[1] * 31, ValueError()]],
+            (dict(pass_at_1=[1, 1], pass_at_32=[1], greedy_reward=[1], failed_samples=[0, 1]), 64),
+            [('sampled', 'ValueError'), ('greedy', 'ValueError')],
+        ),
+        # One slot: a prompt's greedy episode queues behind the other prompt's samples.
+        (
+            {'max_k': 2, 'max_concurrent_eval_episodes': 1},
+            [[1, 0, ValueError()], [ValueError(), 1, ValueError()]],
+            (dict(pass_at_1=[0.5, 1], pass_at_2=[1], failed_samples=[0, 1]), 1),
+            [('greedy', 'ValueError'), ('sampled', 'ValueError'), ('greedy', 'ValueError')],
+        ),
+        (
+            {'max_k': 2},
+            [[ValueError(), RuntimeError(), 1]],
+            ValueError,
+            [('sampled', 'ValueError'), ('sampled', 'RuntimeError')],
+        ),
+        (
+            {'max_k': 3, 'max_concurrent_eval_episodes': 1},
+            [[ValueError(), asyncio.CancelledError(), 1, 1]],
+            asyncio.CancelledError,
+            [('sampled', 'ValueError')],
+        ),
+        ({'max_k': 0}, [], ValidationError, []),
+        ({'max_concurrent_eval_episodes': 0}, [], ValidationError, []),
+    ],
+    ids=['defaults', 'capped', 'no-sample-completed', 'cancelled', 'max-k-0', 'cap-0'],
+)
+def test_pass_at_evaluation(caplog, kwargs, script, expected, logs):
+    log = "_ScriptedAgent[e]: %s evaluation episode failed and is not scored: problem_id=p: %s: "
+    raised, goldens = isinstance(expected, type), []
+    with pytest.raises(expected) if raised else nullcontext():
+        agent = _ScriptedAgent(env_id='e', **kwargs)
+        for _ in range(2):  # A new event loop each time: the cap's slots are per loop.
+            caplog.clear()
+            agent.goldens = goldens = [{'problem_id': 'p', 'outcomes': list(o)} for o in script]
+            interface = MockInferenceInterface()
+            request = EvaluationRequest(inference_interface=interface, num_prompts=len(script))
+            response = asyncio.run(agent.run_evaluation(request))
+            assert (response.metrics(), interface.max_active_requests) == expected
+            for i, result in enumerate(response.results):
+                assert result.prompt == f't{i}'
+                assert (result.greedy_response is None) == (result.greedy_reward is None)
+    assert sorted(caplog.messages) == sorted(log % entry for entry in logs)
+    # Every sample ran, even one queued behind a cancellation; greedy ran only where none raised.
+    assert all(len(golden['outcomes']) == int(raised) for golden in goldens)
